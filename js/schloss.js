@@ -3,17 +3,21 @@
 // index.html ein. Fehlt das Meta-Tag (am eigenen Rechner), wird alles ganz normal unverschlüsselt geladen.
 //
 // Format einer .enc-Datei: IV (16) | AES-256-CBC | HMAC-SHA256 (32) über „Name \0 IV Geheimtext“.
+// Vor data/stueck.json.enc steht zusätzlich das Salz (16 Bytes). So gehören Salz und Drehbuch immer
+// zusammen, auch wenn der Browser nach einem Passwortwechsel noch eine alte Seite im Speicher hat.
 // Schlüssel: PBKDF2-SHA256 → 64 Bytes (32 AES + 32 HMAC). Gespeichert wird nur der nicht
 // auslesbare Schlüssel in IndexedDB, nie das Passwort.
 
 import { h } from './ui.js';
 
 const meta = document.querySelector('meta[name="schloss"]')?.content || '';
-const [salzHex, rundenText] = meta.split(':');
+const runden = Number(meta);
 export const verschluesselt = !!meta;
 
 let schluessel = null;
-const hexZuBytes = (s) => new Uint8Array((s.match(/../g) || []).map((x) => parseInt(x, 16)));
+const DREHBUCH = 'data/stueck.json';
+const SALZ_LAENGE = 16;
+const alsHex = (b) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
 
 // ---------- Schlüssel merken ----------
 
@@ -31,11 +35,11 @@ function db(modus, fn) {
   });
 }
 
-async function leiteAb(passwort) {
+async function leiteAb(passwort, salz) {
   const roh = new TextEncoder().encode(passwort.trim().normalize('NFC'));
   const basis = await crypto.subtle.importKey('raw', roh, 'PBKDF2', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', hash: 'SHA-256', salt: hexZuBytes(salzHex), iterations: Number(rundenText) }, basis, 512);
+    { name: 'PBKDF2', hash: 'SHA-256', salt: salz, iterations: runden }, basis, 512);
   return {
     aes: await crypto.subtle.importKey('raw', bits.slice(0, 32), 'AES-CBC', false, ['decrypt']),
     mac: await crypto.subtle.importKey('raw', bits.slice(32), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']),
@@ -66,7 +70,17 @@ export const adresse = (pfad) => (verschluesselt ? `${pfad}.enc` : pfad);
 /** JSON aus einer Antwort lesen, bei Bedarf entschlüsselt. */
 export async function liesJson(antwort, pfad) {
   if (!verschluesselt) return antwort.json();
-  return JSON.parse(new TextDecoder().decode(await entschluessle(await antwort.arrayBuffer(), pfad)));
+  let puffer = await antwort.arrayBuffer();
+  if (pfad === DREHBUCH) puffer = puffer.slice(SALZ_LAENGE);
+  return JSON.parse(new TextDecoder().decode(await entschluessle(puffer, pfad)));
+}
+
+/** Aktuelles Drehbuch samt Salz holen (immer beim Server nachfragen, offline aus dem Speicher). */
+async function holeDrehbuch() {
+  const antwort = await fetch(adresse(DREHBUCH), { cache: 'no-cache' });
+  if (!antwort.ok) throw new Error('offline');
+  const puffer = await antwort.arrayBuffer();
+  return { salz: new Uint8Array(puffer.slice(0, SALZ_LAENGE)), inhalt: puffer.slice(SALZ_LAENGE) };
 }
 
 /** Verschlüsselte MP3 laden → Blob. */
@@ -81,8 +95,15 @@ export async function ladeAudio(url, name) {
 /** Beim Start: gemerkten Schlüssel nehmen oder nach dem Passwort fragen. Erst danach geht es weiter. */
 export async function oeffneSchloss(main) {
   if (!verschluesselt) return;
-  try { schluessel = (await db('readonly', (s) => s.get(salzHex))) || null; } catch { schluessel = null; }
-  if (schluessel) return;
+  try {
+    const d = await holeDrehbuch();
+    const k = await db('readonly', (s) => s.get(alsHex(d.salz)));
+    if (k) {
+      await entschluessle(d.inhalt, DREHBUCH, k);
+      schluessel = k;
+      return;
+    }
+  } catch { schluessel = null; }
 
   await new Promise((fertig) => {
     const eingabe = h('input', { type: 'password', class: 'sperre-eingabe schloss-eingabe', 'aria-label': 'Familien-Passwort',
@@ -104,12 +125,11 @@ export async function oeffneSchloss(main) {
       knopf.disabled = true;
       meldung.textContent = 'Moment …';
       try {
-        const antwort = await fetch(adresse('data/stueck.json'));
-        if (!antwort.ok) throw new Error('offline');
-        const k = await leiteAb(eingabe.value);
-        await entschluessle(await antwort.arrayBuffer(), 'data/stueck.json', k);
+        const d = await holeDrehbuch();
+        const k = await leiteAb(eingabe.value, d.salz);
+        await entschluessle(d.inhalt, DREHBUCH, k);
         schluessel = k;
-        try { await db('readwrite', (s) => { s.clear(); return s.put(k, salzHex); }); } catch (e) { console.warn('Schlüssel nicht gemerkt', e); }
+        try { await db('readwrite', (s) => { s.clear(); return s.put(k, alsHex(d.salz)); }); } catch (e) { console.warn('Schlüssel nicht gemerkt', e); }
         fertig();
       } catch (e) {
         meldung.textContent = e instanceof FalscherSchluessel

@@ -2,7 +2,7 @@
 // Strategie „zuerst Netz, sonst Cache“: Online kommt immer die neueste Version
 // (auch ein geändertes Drehbuch), offline die zuletzt geladene.
 
-const CACHE = 'buehne-frei-v4';
+const CACHE = 'buehne-frei-v5';
 const AUDIO_CACHE = 'buehne-frei-audio'; // Profi-Stimmen (füllt die App selbst, siehe js/profi.js)
 const NETZ_TIMEOUT_MS = 4000;
 
@@ -91,8 +91,9 @@ self.addEventListener('fetch', (event) => {
 
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
+    // no-cache: beim Server nachfragen, sonst zeigt der Browser bis zu 10 Minuten lang eine alte Version.
     try {
-      const antwort = await mitTimeout(fetch(req), NETZ_TIMEOUT_MS);
+      const antwort = await mitTimeout(fetch(req, { cache: 'no-cache' }), NETZ_TIMEOUT_MS);
       if (antwort.ok) cache.put(req, antwort.clone());
       return antwort;
     } catch {
